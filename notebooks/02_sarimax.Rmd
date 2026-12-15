@@ -1,0 +1,319 @@
+---
+title: "Final Project: SARIMAX Models"
+author: "Tori Healey, Janvi Gandhi, Nick Thompson"
+date: "2026-03-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(readr)    
+library(tsibble)  
+library(feasts)
+library(zoo)
+library(fable)
+library(feasts)
+library(dplyr)
+library(tseries)
+library(ggplot2)
+library(KFAS)
+```
+
+
+
+#### Load Data
+```{r load}
+data <- read_csv("flu_weather_traffic_weekly.csv")
+```
+
+#### Clean data and turn into a tsibble
+
+
+```{r clean}
+#drop 2025 week 53; unclear why this data point exists. 2025 did not have 53 weeks.
+data <- data %>%
+  filter(!(YEAR == 2025 & WEEK == 53))
+#turn into tsibble
+df_ts <- data %>%
+    mutate(
+        week_date = yearweek(sprintf("%d W%02d", YEAR, WEEK))
+    ) %>%
+    as_tsibble(index = week_date)
+#fill missing week (2025 week 53):
+# Fill implicit gaps (if any) so all dates are present
+df_ts <- df_ts %>%
+  fill_gaps()
+
+# Interpolate missing values using linear interpolation
+df_ts <- df_ts %>%
+  mutate(value = zoo::na.approx(`TOTAL POSITIVE`, x = week_date, na.rm = FALSE))
+
+#rename new value column
+colnames(df_ts)[colnames(df_ts) == 'TOTAL POSITIVE'] <- 'total_positive'
+```
+
+## Part 1: EDA
+
+#### Basic plot of positive cases
+
+```{r plot}
+autoplot(df_ts, value) +
+  labs(title = "Positive Flu Tests by Week, Illinois", y = "Positive Tests")
+```
+
+
+#### Seasonal Decomposition
+```{r decomp}
+
+df_ts |>
+  model(
+    classical_decomposition(value, type = "multiplicative")
+  ) |>
+  components() |>
+  autoplot() +
+  labs(title = "Classical multiplicative decomposition of total
+                flu cases in IL")
+```
+
+
+We do not see any clear trend over time. At first glance, this is surprising -- we might expect the raw number of flu cases to grow as population grows. However, IL's population was relatively unchanged over 2015-2025, so the lack of trend makes sense.
+
+#### ACF and PACF plots
+```{r acf}
+#acf
+acf_result <- acf(df_ts$value, lag.max = 52, plot = TRUE)
+```
+
+
+```{r pacf}
+#pacf
+pacf_result <- pacf(df_ts$value, lag.max = 52, plot = TRUE)
+```
+
+
+We see from the PACF that today's flu data is most strongly autocorrelated with the data from 1 week ago. We see this significance persist until t = 3 weeks ago. We see some slights spikes in PACF around 40-50 weeks out, which may indicate some sort of (rough) 1-year seasonality.
+
+#### First difference plot
+```{r log retail first difference plot}
+df_ts_firstdiff<-df_ts %>%
+  mutate(first_diff = value - lag(value))
+autoplot(df_ts_firstdiff, first_diff) +
+  labs(title = "IL Flu Cases, First Differences", y = "Cases")
+```
+
+
+Taking the first differences flattens out the data set a bit, but we still see sharp spikes around flu season.
+
+#### Naive seasonal difference plot (season = 52 weeks)
+```{r log retail seasonal difference plot}
+df_ts_seasonal<-df_ts %>%
+  mutate(seasonal_diff = value - lag(value, 52))
+autoplot(df_ts_seasonal, seasonal_diff) +
+  labs(title = "IL Flu Cases, Seasonal Differences", y = "Cases")
+```
+
+
+Taking a 52-week seasonal difference does not stabilize the data much -- this makes sense, since the flu season doesn't come every 52 weeks on the dot.
+
+Having done this EDA, we now better understand the seasonality, autocorrelation, and trend in the time series. This better prepares us to create our SARIMAX models.
+
+## Part 2: Prepare data
+
+### Create vars: lagged traffic, temp z score, lagged temp z score 
+
+Z-scores measure changes over time rather than levels, which can prevent the detection of spurious correlation.
+
+```{r traffic z score}
+#traffic z score
+df_ts <- df_ts %>%
+  group_by(WEEK) %>%
+  mutate(
+    traffic_z = (TRAFFIC_EVENT_IMPACT - mean(TRAFFIC_EVENT_IMPACT, na.rm = TRUE)) / sd(TRAFFIC_EVENT_IMPACT, na.rm = TRUE)
+  ) %>%
+  ungroup()
+```
+
+```{r lagged traffics}
+#lagged traffic z score
+df_ts <- df_ts %>%
+  mutate(traffic_event_impact_lag1 = dplyr::lag(traffic_z, n = 1))
+```
+
+```{r z score}
+#temp z score
+df_ts <- df_ts %>%
+  group_by(WEEK) %>%
+  mutate(
+    tavg_z = (TAVG - mean(TAVG, na.rm = TRUE)) / sd(TAVG, na.rm = TRUE)
+  ) %>%
+  ungroup()
+```
+
+```{r lagged z}
+#lagged temp z score
+df_ts <- df_ts %>%
+  mutate(tavg_z_lag1 = dplyr::lag(tavg_z, n = 1))
+```
+
+
+### Split test and train data
+```{r split}
+#withhold September 2024 to current day as a test set
+df_ts_train<- df_ts |> slice(1:466)
+df_ts_test<-df_ts |> slice(467:538)
+```
+
+```{r auto sarima covid create}
+#create covid dummy
+df_ts_train$covid<-ifelse(((df_ts_train$YEAR == 2020 & df_ts_train$WEEK >11) | (df_ts_train$YEAR == 2021 & df_ts_train$WEEK <20)), 1, 0)
+df_ts_test$covid<-0
+```
+
+
+## Part 3: SARIMAX Models
+
+
+### SARIMAX1: Exogenous variable of lagged traffic
+
+```{r sarimax1}
+#use auto ARIMA specifications
+fit_sarimax1 <- df_ts_train |>
+  model(
+    sarimax1 = ARIMA(log(value+1)~traffic_event_impact_lag1)
+  )
+report(fit_sarimax1)
+```
+
+
+We want to build a prediction data set that 1) does not have flu cases and 2) uses predictions for temperature and traffic.
+We will use a "seasonal naive" method and use the temp/traffic data from exactly one year ago (or two years ago, if one year ago is also in the prediction window)
+
+```{r build new data}
+new_data<-df_ts_test|> slice(1:53)
+sliced<- df_ts_train|>slice(414:466)
+new_data$traffic_event_impact_lag1<-sliced$traffic_event_impact_lag1
+new_data$tavg_z<-sliced$tavg_z
+new_data$tavg_z_lag1<-sliced$tavg_z_lag1
+```
+
+
+
+Now that the "future data" exists, let's forecast predictions and map them against reality.
+
+```{r auto traffic pred}
+#plot the predictions
+fit_sarimax1 |> forecast(new_data=new_data) |>
+  autoplot(df_ts) +
+  labs(y = "Flu Cases", title = "IL Flu Cases, Predicted (SARIMAX w/ Traffic)", x="Week")
+```
+
+
+We see the forecast somewhat matches reality, but the prediction interval is wide. Let's quantify the accuracy:
+
+```{r sarimax1 fc}
+#evaluate accuracy
+fc_sarimax1 <- fit_sarimax1 |>
+  forecast(new_data = new_data)
+accuracy(fc_sarimax1, new_data)
+```
+
+
+### SARIMAX2: Temp Z Score
+
+We will do a similar model, except now we will use the z-score of temperature as the exogenous variable.
+
+```{r sarimax2}
+#use auto ARIMA specifications
+fit_sarimax2 <- df_ts_train |>
+  model(
+    sarimax2 = ARIMA(log(value+1)~tavg_z_lag1)
+  )
+report(fit_sarimax2)
+```
+
+```{r sarimax2 predict}
+#plot the predictions
+fit_sarimax2 |> forecast(new_data=new_data) |>
+  autoplot(df_ts) +
+  labs(y = "Flu Cases", title = "IL Flu Cases, Predicted (SARIMAX w/ Temperature)", x="Week")
+```
+
+
+```{r sarimax2 fc}
+#evaluate accuracy
+fc_sarimax2 <- fit_sarimax2 |>
+  forecast(new_data = new_data)
+accuracy(fc_sarimax2, new_data)
+```
+
+
+Based on RMSE/MAE, we see that ARIMAX with temperature data performs slightly better than ARIMAX with traffic data. But now we can try combining them.
+
+### SARIMAX3: Temperature and Traffic
+
+Now let's use both temperature and traffic z-scores as the exogenous variables and see if it improves upon our prior predictions.
+
+```{r sarimax3}
+#use auto ARIMA specifications
+fit_sarimax3 <- df_ts_train |>
+  model(
+    sarimax3 = ARIMA(log(value+1)~tavg_z_lag1+traffic_event_impact_lag1)
+  )
+report(fit_sarimax3)
+```
+
+```{r sarimax3 predict graph}
+#plot the predictions
+fit_sarimax3 |> forecast(new_data=new_data) |>
+  autoplot(df_ts) +
+  labs(y = "Flu Cases", title = "IL Flu Cases, Predicted (SARIMAX w/ Temperature and Traffic)", x="Week")
+```
+
+
+```{r sarimax3 fc acc}
+#evaluate accuracy
+fc_sarimax3 <- fit_sarimax3 |>
+  forecast(new_data = new_data)
+accuracy(fc_sarimax3, new_data)
+```
+
+
+Using both variables did not improve the predictive power, as measured by the RMSE and MAE. Let's move forward with just using the temperature Z-score as an exogenous predictor.
+
+### SARIMAX 4: Lagged Temperature and Covid Dummy Variable
+
+We know that the temperature variable helps improve model accuracy. However, we should add an "intervention" into this model to account for the shock to flu cases during the Covid-19 pandemic.
+
+Covid lockdowns began in the 11th week of 2020. Scientists note that Covid disrupted the 2020 - 2021 flu season, which they cite as ending in May 2021. As such, we define 2020 week 12 through 2021 week 19 (March 2020 - May 2021) as "the Covid period".
+Source: https://pmc.ncbi.nlm.nih.gov/articles/PMC8376231/
+
+```{r auto sarima covid}
+#create covid dummy
+df_ts_train$covid<-ifelse(((df_ts_train$YEAR == 2020 & df_ts_train$WEEK >11) | (df_ts_train$YEAR == 2021 & df_ts_train$WEEK <20)), 1, 0)
+new_data$covid<-0
+#use auto ARIMA specifications plus covid dummy
+fit_auto_covid <- df_ts_train |>
+  model(
+    arima_auto_covid = ARIMA(log(value+1)~covid+tavg_z_lag1)
+  )
+report(fit_auto_covid)
+```
+
+
+```{r sarimax3 predict}
+#plot the predictions
+fit_auto_covid |> forecast(new_data=new_data) |>
+  autoplot(df_ts) +
+  labs(y = "Flu Cases", title = "IL Flu Cases, Predicted (SARIMAX w/ Temperature and Covid)", x="Week")
+```
+
+```{r sarimax3 fc}
+#evaluate accuracy
+fc_covid <- fit_auto_covid |>
+  forecast(new_data = new_data)
+accuracy(fc_covid, new_data)
+```
+
+
+
+This model behaves similarly to the model with just the temperature variable, but given the importance of modelling the Covid dynamic, we will use this one as our "final" SARIMAX model.
